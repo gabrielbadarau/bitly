@@ -1,49 +1,20 @@
-# Bitly Clone
+# Bitly Clone: URL shortener (.NET 10, Redis, PostgreSQL)
 
-A URL shortener built with **.NET 10**, following the
-[HelloInterview Bitly breakdown](https://www.hellointerview.com/learn/system-design/problem-breakdowns/bitly)
-as the reference spec, deviating deliberately where noted.
+A read-optimized URL shortener with separate Read and Write services, a Redis-backed collision-free code generator, cache-aside redirects and an nginx gateway. It runs locally with a single `docker compose up`.
 
-Local-only, zero-cost: everything runs via Docker (Rancher Desktop), no cloud services required.
+The design follows the [HelloInterview Bitly breakdown](https://www.hellointerview.com/learn/system-design/problem-breakdowns/bitly) as the reference spec. I deviate from it where noted and document why.
 
-## Reference spec summary
+## What this demonstrates
 
-**Functional requirements**
-- Submit a long URL, get back a short one, with optional custom alias and expiration date
-- Visiting a short URL redirects to the original long URL
-- Out of scope: user authentication, click analytics
-
-**Non-functional requirements**
-- Uniqueness: each short code maps to exactly one long URL
-- Redirect latency under 100ms
-- 99.99% availability (favor availability over strict consistency)
-- Scale target: 1B shortened URLs, 100M daily active users
-- Read-heavy: redirects vastly outnumber URL creations
-
-**Data model**
-- `ShortUrl`: code, long URL, created-at, custom alias, expiration date
-- `User`: creator of a short URL (omitted in this implementation — auth is out of scope)
-
-**API** — both routed through a single public gateway (`http://localhost:8080`)
-- `POST /urls` — create a short URL (`{ longUrl, customAlias?, expirationDate? }` → `{ shortUrl }`; JSON fields
-  are camelCase, .NET's default, rather than the reference spec's snake_case). `400` for an invalid URL or a
-  reserved alias, `409` if the code/alias is already in use, `429` past 5 requests/10s per client.
-- `GET /{code}` — `302` redirect to the original URL, `404` if unknown, `410` if past its expiration date, `429`
-  past 20 requests/10s per client. Expired rows are also purged from the database periodically by a background
-  job, not just hidden from reads.
-
-**Deep dives covered by the reference article** (built incrementally in this repo):
-1. **Uniqueness** — hash+base62 vs. a Redis-backed global counter with base62 encoding
-2. **Fast redirects** — DB indexing → in-memory cache (Redis) → CDN/edge
-3. **Scale to 1B URLs / 100M DAU** — Read/Write service split, counter coordination, multi-region, HA
-
-## Stack
-
-- .NET 10, ASP.NET Core Web API (Controllers)
-- Separate Read and Write services (independent scaling for the read-heavy redirect path vs. the rare create path)
-- nginx load balancer in front of multiple Read service instances
-- Everything - Postgres, Redis, nginx, and both .NET services - runs via Docker Compose (Rancher Desktop)
-- Local only — no cloud dependencies
+| Concern | Solution |
+|---|---|
+| Unique short codes without collisions | Redis `INCRBY` global counter + base62 encoding. Codes are collision-free by construction, and a unique index in Postgres acts as the safety net |
+| Counter contention across instances | Each Write instance reserves a batch of 1,000 values per Redis round-trip and hands them out locally |
+| Read-heavy traffic (redirects >> creates) | Read and Write are separate services that scale independently. Read sits behind nginx (round-robin, 2 instances) |
+| Fast redirects | Cache-aside in Redis. The key TTL equals the link's expiration date, so a cache hit never serves an expired link |
+| Expired links | `410 Gone` on read, plus a background job that bulk-deletes expired rows (`ExecuteDeleteAsync`, one SQL `DELETE`) |
+| Abuse | Per-IP fixed-window rate limits: 5 req/10s on create, 20 req/10s on redirect (`429`) |
+| Startup ordering | Docker healthchecks plus `depends_on: service_healthy`, so nginx only starts once every service is truly ready |
 
 ## Architecture
 
@@ -72,35 +43,55 @@ graph TD
     Read2 -.->|"on cache miss:<br/>SELECT, then populate cache"| Postgres
 ```
 
-- **Write path**: create → reserve a code from the Redis-backed counter (batched, one round-trip per 1,000
-  codes) → insert into Postgres. A background job periodically deletes expired rows.
-- **Read path**: redirect → check Redis cache first; on a miss, query Postgres and populate the cache for next
-  time (cache-aside). Two Read instances behind nginx, load-balanced round-robin.
-- Both services share the same Postgres and Redis - Redis is the single source of truth for code uniqueness,
-  not just a cache.
+- **Write path:** create → reserve a code from the batched Redis counter → insert into Postgres.
+- **Read path:** redirect → check Redis → on a miss, query Postgres and populate the cache.
+- Redis is both a cache and the source of truth for code uniqueness, so it runs with AOF persistence and a named volume.
 
-## Project structure
+## Design decisions and trade-offs
 
-```
-src/
-  Bitly.Domain/       Shared entity (ShortUrl) + EF Core DbContext + migrations
-  Bitly.WriteApi/      POST /urls - code generation (RedisCodeGenerator, batched counter),
-                       expired-row cleanup (ExpiredShortUrlCleanupService, background job), Dockerfile
-  Bitly.ReadApi/       GET /{code} - redirects (ShortUrlCache, cache-aside), Dockerfile
-nginx/nginx.conf       Load balancer config (round-robins across Read service instances)
-web/                   Minimal React + Vite + TypeScript UI (create a short URL, see the result)
-docker-compose.yml     Full stack: PostgreSQL + Redis + nginx + Write service + 2 Read service instances
-Bitly.slnx             Solution file
-```
+| Decision | Why | Trade-off I accepted |
+|---|---|---|
+| Counter + base62 instead of hash + collision retry | Collision-free by construction, with no retry logic | Codes are sequential and enumerable (`/1`, `/2`, …). Rate limiting slows scraping but doesn't stop it. A reversible scramble such as Feistel/XOR before base62 is the next step |
+| Batch reservation (1,000 per `INCRBY`) | One Redis round-trip per 1,000 creates (checked in `INFO commandstats`: 10 creates → 1 `INCRBY`) | A crashed instance skips its unused values, which leaves gaps. Uniqueness is preserved |
+| Cache-aside, not write-through | The first reader pays the miss, and creates never touch the cache | No negative caching, so unknown codes always hit Postgres (partly mitigated by rate limiting) |
+| TTL aligned to `ExpirationDate` | A hit can be trusted with no extra check | The default TTL for non-expiring links is 24h, only to bound memory |
+| Single Write instance | Creates are rare, and this follows the reference premise | No redundancy on the write path. Redirects keep working if it goes down |
+| Redis `maxmemory`/LRU not configured | Dataset is far too small locally | Needs setting once the cache size matters |
 
-## Prerequisites
+## Measured results (local, single machine)
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download)
-- Docker, e.g. via [Rancher Desktop](https://rancherdesktop.io/)
+- Redirect latency: about 2.6–3.7 ms per request uncached (Postgres) vs about 1.8 ms from the Redis cache.
+- This is a local database with a tiny dataset and no network hop, so the gain is modest. I don't claim production-scale numbers. The mechanism is what was verified: deleting the row from Postgres after it was cached still redirects, which proves the hit bypasses the database.
+- Load balancing is verified through an `X-Instance-Name` header. Requests alternate between `read-a` and `read-b`.
 
-## Running locally
+## Bugs found by testing against the running system
 
-**Option 1 — full stack via Docker (recommended)**
+- **Counter sentinel bug:** `_batchEnd` defaulted to `0`, so on the first call after every restart the generator skipped reserving a batch and returned code `"0"`. That would have caused a collision on the second restart. Fixed with a `-1` sentinel, then verified by restarting twice.
+- **nginx prefix matching:** `location /urls` also matched `/urlstest`, so a valid alias returned a false `404`. Fixed with an exact match, `location = /urls`.
+- **UTC handling:** a valid ISO-8601 timestamp with a `+00:00` offset parsed as `DateTimeKind.Local` and crashed Npgsql. Fixed by normalizing to UTC.
+- **Middleware order:** `UseCors()` runs before `UseRateLimiter()`. Otherwise a `429` would reach the browser as an opaque CORS failure.
+
+## Known limitations
+
+- Sequential, guessable codes (see above).
+- If Redis data is lost, the counter restarts and creates fail with a clean `409`. There is no retry with a new code yet.
+- No auth and no click analytics (out of scope in the reference spec).
+
+## Stack
+
+.NET 10 (ASP.NET Core controllers, EF Core), PostgreSQL 16, Redis, nginx, Docker Compose, React + Vite + TypeScript (minimal UI).
+
+## API
+
+Everything goes through the gateway at `http://localhost:8080`.
+
+- `POST /urls` takes `{ longUrl, customAlias?, expirationDate? }` and returns `{ shortUrl }`. It answers `400` for an invalid URL or reserved alias, `409` for a duplicate code, `429` past the limit.
+- `GET /{code}` returns `302` to the original URL, `404` if unknown, `410` if expired, `429` past the limit.
+- `GET /health` is available on every service.
+
+## Run it
+
+**Option 1: full stack in Docker (recommended)**
 
 ```bash
 dotnet tool restore
@@ -110,11 +101,15 @@ dotnet ef database update --project src/Bitly.Domain --startup-project src/Bitly
 docker compose up -d --build
 ```
 
-Everything - Postgres, Redis, nginx, the Write service, and two Read instances - builds and starts with that
-last command. The whole API is reachable through the gateway at `http://localhost:8080`; individual instances
-are also directly reachable at `5299` (Write) and `5300`/`5301` (Read) for debugging.
+Create and follow a link:
 
-**Option 2 — run the .NET services directly on the host** (faster edit/rebuild loop while developing)
+```bash
+curl -X POST http://localhost:8080/urls -H "Content-Type: application/json" \
+  -d '{"longUrl": "https://example.com"}'
+curl -i http://localhost:8080/<code>
+```
+
+**Option 2: .NET services on the host (faster dev loop)**
 
 ```bash
 docker compose up -d postgres redis
@@ -126,29 +121,30 @@ dotnet user-secrets set "ConnectionStrings:Redis" "localhost:6379" --project src
 dotnet user-secrets set "ConnectionStrings:BitlyDb" "Host=localhost;Port=5432;Database=bitly;Username=bitly;Password=bitly_dev_only" --project src/Bitly.ReadApi
 dotnet user-secrets set "ConnectionStrings:Redis" "localhost:6379" --project src/Bitly.ReadApi
 
-dotnet run --project src/Bitly.WriteApi --urls http://localhost:5299                        # POST /urls
-INSTANCE_NAME=read-a dotnet run --project src/Bitly.ReadApi --urls http://localhost:5300     # GET /{code}
+dotnet run --project src/Bitly.WriteApi --urls http://localhost:5299
+INSTANCE_NAME=read-a dotnet run --project src/Bitly.ReadApi --urls http://localhost:5300
 ```
 
-This path hits each service directly (`5299`, `5300`) rather than through nginx - the gateway routes by Docker
-Compose service name, so it can't reach processes running outside Docker. To test the load-balanced/gateway
-topology itself, use Option 1.
+This path hits the services directly (`5299`, `5300`) and bypasses nginx, because the gateway routes by Compose service name.
 
-Health check: `GET /health` on any service (ASP.NET Core's built-in Health Checks middleware)
-
-## Web UI
-
-A minimal React + Vite + TypeScript page (`web/`) - one form (long URL, optional custom alias/expiration),
-submits to the gateway, shows the resulting short link. No auth, no history/list of links (matches the
-reference spec - auth is out of scope).
+**Web UI**
 
 ```bash
-cd web
-npm install
-npm run dev
+cd web && npm install && npm run dev   # http://localhost:5173
 ```
 
-Open `http://localhost:5173`. Requires the API to be running (either option above) - the UI calls
-`http://localhost:8080/urls` directly, which is a cross-origin request from the UI's own dev-server origin, so
-`Bitly.WriteApi` has a narrow CORS policy (`AllowedUiOrigin` in its `appsettings.json`) allowing only that one
-origin, only for that one endpoint.
+The UI calls the gateway cross-origin, so the Write API has a CORS policy scoped to that one endpoint.
+
+## Project structure
+
+```
+src/
+  Bitly.Domain/      Shared entity (ShortUrl), DbContext, migrations
+  Bitly.WriteApi/    POST /urls, RedisCodeGenerator (batched counter), expired-row cleanup job
+  Bitly.ReadApi/     GET /{code}, ShortUrlCache (cache-aside)
+nginx/nginx.conf     Gateway: exact-match /urls to Write, everything else round-robin to Read
+web/                 React + Vite + TypeScript UI
+docker-compose.yml   Postgres, Redis, nginx, Write API, 2x Read API
+```
+
+Detailed build log with the reasoning behind every step: [`CLAUDE.md`](CLAUDE.md).
